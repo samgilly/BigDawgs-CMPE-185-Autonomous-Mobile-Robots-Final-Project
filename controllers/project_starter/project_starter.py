@@ -230,11 +230,17 @@ def main() -> None:
     step_count = 0
     relocalization_steps_remaining = 0
     relocalization_needs_plan = False
-    # The first blocked event must force localization before obstacle A*.
-    localization_confirmed = False
+    # The nominal start pose is known.  Later recovery is driven by scan/map
+    # mismatch, not by a timer that assumes a kidnapping occurred.
+    localization_confirmed = True
 
     dynamic_plan_attempts = 0
     maximum_dynamic_plan_attempts = 3
+    first_recovery_pending = True
+    relocalization_attempts = 0
+    last_recovery_used_room_prior = False
+    dynamic_obstacle_grace_steps = 0
+    recovery_completed_once = False
    
     
     print("CMPE 185 autonomous indoor delivery starter, release 4.0.0")
@@ -249,6 +255,10 @@ def main() -> None:
     
     relocalization_angular_speed = 0.4
     step_seconds = time_step / 1000.0
+    startup_settling_steps = max(
+        1,
+        int(2.5 / step_seconds),
+    )
 
     relocalization_duration_steps = int(
         (4.0 * math.pi)
@@ -257,28 +267,24 @@ def main() -> None:
     # Relocalization state
     relocalization_steps_remaining = 0
     relocalization_needs_plan = False
-    localization_confirmed = False
+    localization_confirmed = True
     dynamic_plan_attempts = 0
     maximum_dynamic_plan_attempts = 3
     using_dynamic_route = False
 
-    # Final evaluation mode: the kidnapping occurs during the first five
-    # seconds. Perform one recovery using the known drop-off room, then lock
-    # localization and use A* for the rest of the mission.
-    force_initial_kidnap_recovery = True
-    initial_recovery_trigger_steps = max(
-        1,
-        int(5.0 / step_seconds),
-    )
-    initial_recovery_started = False
-    localization_locked = False
-    
     def start_relocalization(use_dropoff_prior: bool =False) -> None:
         nonlocal relocalization_steps_remaining
         nonlocal relocalization_needs_plan
         nonlocal localization_confirmed
         nonlocal dynamic_plan_attempts
         nonlocal using_dynamic_route
+        nonlocal relocalization_attempts
+        nonlocal last_recovery_used_room_prior
+        nonlocal dynamic_obstacle_grace_steps
+
+        relocalization_attempts += 1
+        last_recovery_used_room_prior = use_dropoff_prior
+        dynamic_obstacle_grace_steps = 0
     
         # Use the known lower-right kidnapping room.
         if use_dropoff_prior:
@@ -310,7 +316,11 @@ def main() -> None:
     
         safety.reset_for_waypoint()
     
-        print("INFO: starting global relocalization")
+        print(
+            "INFO: starting "
+            + ("drop-off-room" if use_dropoff_prior else "global")
+            + " relocalization"
+        )
     
     while robot.step(time_step) != -1:
         step_count += 1
@@ -323,25 +333,89 @@ def main() -> None:
         scan_points = lidar_points_in_robot_frame(lidar)
         estimate = localizer.update(odometry_pose, delta_motion, scan_points, grid)
 
-        if (
-            force_initial_kidnap_recovery
-            and not initial_recovery_started
-            and step_count >= initial_recovery_trigger_steps
-        ):
-            initial_recovery_started = True
+        # Let the nominal particle cloud settle against the first few scans.
+        # This is not a forced kidnapping recovery: it only prevents a noisy
+        # startup likelihood from being mistaken for one.  Once this short
+        # window expires, ordinary scan-mismatch detection is active again.
+        if step_count <= startup_settling_steps:
             localizer.relocalization_requested = False
-            start_relocalization(use_dropoff_prior=True)
+            localizer.recovery_streak = 0
+            localizer.recovery_cooldown = 0
+
+        # A newly placed obstacle can look like a localization failure because
+        # its LiDAR returns are not present in the static map.  Give the normal
+        # navigation state a chance to classify it and invoke A* before the
+        # mismatch detector is allowed to start another global recovery.
+        front_ranges = [
+            math.hypot(x, y)
+            for x, y in scan_points
+            if x > 0.0 and abs(math.atan2(y, x)) < 0.70
+        ]
+        obstacle_near = (
+            min(front_ranges, default=float("inf"))
+            <= safety.avoidance_distance + 0.20
+        )
+
+        if dynamic_obstacle_grace_steps > 0:
+            dynamic_obstacle_grace_steps -= 1
+
+        # Once A* has already identified a temporary obstacle, do not let the
+        # obstacle's missing-from-static-map returns start a second global
+        # recovery before the detour has a chance to execute.
+        if (
+            dynamic_obstacle_grace_steps > 0
+            and localizer.relocalization_requested
+        ):
+            localizer.relocalization_requested = False
+            localizer.recovery_streak = 0
+
+        # After the first scan-confirmed recovery, ordinary navigation stays
+        # in obstacle-avoidance mode.  A compact obstacle or a temporary
+        # detour can make the static-map likelihood look bad, but that is not
+        # enough reason to restart global localization.  The explicit
+        # three-failed-A* fallback below can still request recovery.
+        if (
+            recovery_completed_once
+            and localizer.relocalization_requested
+            and relocalization_steps_remaining == 0
+            and not relocalization_needs_plan
+        ):
+            print(
+                "INFO: pose already confirmed; treating scan mismatch "
+                "as a temporary obstacle"
+            )
+            localizer.relocalization_requested = False
+            localizer.recovery_streak = 0
+
+        # Once a pose has been confirmed, a nearby forward return is handled
+        # as a possible dynamic obstacle first.  The blocked-route branch
+        # below will run A*; it falls back to relocalization only after three
+        # unsuccessful plans.  During the initial/active recovery, keep the
+        # request intact so localization still has priority.
+        if (
+            localization_confirmed
+            and obstacle_near
+            and localizer.relocalization_requested
+        ):
+            print(
+                "INFO: nearby LiDAR return; allowing A* before relocalization"
+            )
+            localizer.relocalization_requested = False
+            localizer.recovery_streak = 0
 
         if (
             localizer.relocalization_requested
             and relocalization_steps_remaining == 0
             and not relocalization_needs_plan
-            and not localization_locked
+            and not recovery_completed_once
+            and not obstacle_near
+            and not safety.blocked
         ):
             localizer.relocalization_requested = False
-
+            use_room_prior = first_recovery_pending
+            first_recovery_pending = False
             start_relocalization(
-                use_dropoff_prior=False
+                use_dropoff_prior=use_room_prior
             )
                 # ==============================================================
         # STATE 1: RELocalization has highest priority.
@@ -368,13 +442,26 @@ def main() -> None:
                 relocalization_steps_remaining <= 0
                 and not localizer.pose_is_confident()
             ):
-                relocalization_steps_remaining = int(
-                    0.5 * relocalization_duration_steps
-                )
-                print(
-                    "INFO: localization not confident; "
-                    "continuing global scan"
-                )
+                if (
+                    last_recovery_used_room_prior
+                    and relocalization_attempts == 1
+                ):
+                    print(
+                        "INFO: drop-off prior rejected; "
+                        "switching to global scan"
+                    )
+                    start_relocalization(use_dropoff_prior=False)
+                else:
+                    relocalization_steps_remaining = int(
+                        0.5 * relocalization_duration_steps
+                    )
+                    print(
+                        "INFO: localization not confident; "
+                        "continuing global scan "
+                        f"(score={localizer.last_best_log_score:.2f}, "
+                        f"margin={localizer.last_mode_margin:.2f}, "
+                        f"spread={localizer.last_position_spread_m:.2f})"
+                    )
 
         # ==============================================================
         # STATE 2: Relocalization rotation finished.
@@ -421,15 +508,18 @@ def main() -> None:
 
                     relocalization_needs_plan = False
                     localization_confirmed = True
+                    recovery_completed_once = True
                     dynamic_plan_attempts = 0
                     localizer.defer_resampling = False
                     localizer.relocalization_requested = False
+                    relocalization_attempts = 0
+                    dynamic_obstacle_grace_steps = 0
 
-                    # The first successful recovery is final for this trial.
-                    # Do not let later low-likelihood samples trigger another
-                    # global recovery; later blocked routes use A*.
-                    localization_locked = True
-                    localizer.recovery_cooldown = 10**9
+                    # This candidate passed the scan-consistency gate.  Keep
+                    # a short cooldown to avoid an immediate duplicate
+                    # request, but never permanently lock localization: a
+                    # later kidnapping must be recoverable.
+                    localizer.recovery_cooldown = 120
 
                     safety.reset_for_waypoint()
 
@@ -473,26 +563,17 @@ def main() -> None:
                     safety.state = "relocalize"
                     mission_complete = False
 
-                    if (
-                        dynamic_plan_attempts
-                        >= maximum_dynamic_plan_attempts
-                        and not localization_locked
-                    ):
+                    if dynamic_plan_attempts >= maximum_dynamic_plan_attempts:
                         print(
                             "WARNING: three A* attempts failed; "
                             "injecting particles again"
                         )
 
-                        start_relocalization(use_dropoff_prior=False)
-                    elif (
-                        dynamic_plan_attempts
-                        >= maximum_dynamic_plan_attempts
-                    ):
-                        print(
-                            "WARNING: A* retry limit reached; "
-                            "keeping localized estimate"
+                        use_room_prior = first_recovery_pending
+                        first_recovery_pending = False
+                        start_relocalization(
+                            use_dropoff_prior=use_room_prior
                         )
-                        safety.reset_for_waypoint()
 
         # ==============================================================
         # STATE 3: Normal navigation.
@@ -644,14 +725,20 @@ def main() -> None:
                     and relocalization_steps_remaining == 0
                     and not relocalization_needs_plan
                 ):
+                    # Once localization has been confirmed, a blocked route
+                    # is handled as a temporary obstacle first.  If A* cannot
+                    # produce a detour after several attempts, the caller
+                    # below falls back to global relocalization.
                     if not localization_confirmed:
                         print(
-                            "WARNING: blocked route; "
+                            "WARNING: blocked route/map mismatch; "
                             "relocalizing before A*"
                         )
 
+                        use_room_prior = first_recovery_pending
+                        first_recovery_pending = False
                         start_relocalization(
-                            use_dropoff_prior=False
+                            use_dropoff_prior=use_room_prior
                         )
 
                         linear_speed = 0.0
@@ -680,6 +767,7 @@ def main() -> None:
                             active_waypoint = 0
                             using_dynamic_route = True
                             dynamic_plan_attempts = 0
+                            dynamic_obstacle_grace_steps = 200
                             safety.reset_for_waypoint()
 
                             print(
@@ -694,23 +782,13 @@ def main() -> None:
                                 f"{maximum_dynamic_plan_attempts})"
                             )
 
-                            if (
-                                dynamic_plan_attempts
-                                >= maximum_dynamic_plan_attempts
-                                and not localization_locked
-                            ):
+                            if dynamic_plan_attempts >= maximum_dynamic_plan_attempts:
+                                dynamic_obstacle_grace_steps = 0
+                                use_room_prior = first_recovery_pending
+                                first_recovery_pending = False
                                 start_relocalization(
-                                    use_dropoff_prior=False
+                                    use_dropoff_prior=use_room_prior
                                 )
-                            elif (
-                                dynamic_plan_attempts
-                                >= maximum_dynamic_plan_attempts
-                            ):
-                                print(
-                                    "WARNING: A* retry limit reached; "
-                                    "keeping localized estimate"
-                                )
-                                safety.reset_for_waypoint()
                             else:
                                 safety.reset_for_waypoint()
     

@@ -34,13 +34,25 @@ class StudentLocalizer:
         self.random = Random(185)
         self.particles: list[Particle] = []
         self.recovery_streak = 0
-        self.recovery_cooldown = 600
+        # Recovery must be allowed immediately after a kidnapping.  The
+        # controller itself applies a short cooldown after a confirmed
+        # recovery; a long startup cooldown can let the filter collapse onto
+        # a mirrored room before it is allowed to recover.
+        self.recovery_cooldown = 0
         self.relocalization_requested = False
         self.last_position_spread_m = float("inf")
         self.last_heading_concentration = 0.0
         self.last_effective_sample_size = float("inf")
         self.last_max_weight = 0.0
         self.defer_resampling = False
+        self.last_best_log_score = float("-inf")
+        self.last_second_mode_log_score = float("-inf")
+        self.last_mode_margin = 0.0
+        self.last_pose_log_score = float("-inf")
+        self.last_unexpected_endpoint_fraction = 1.0
+        self.last_mismatch_sector_fraction = 1.0
+        self.confirmation_streak = 0
+        self._last_candidate_xy: tuple[float, float] | None = None
         
     def inject_global_particles(self, occupancy_grid, fraction=0.25):
         count = int(fraction * len(self.particles))
@@ -60,7 +72,9 @@ class StudentLocalizer:
             particle.theta = self.random.uniform(-pi, pi)
             particle.weight = 1.0 / len(self.particles)
             
-        self.recovery_cooldown = 600
+        self.recovery_cooldown = 0
+        self.confirmation_streak = 0
+        self._last_candidate_xy = None
     def inject_dropoff_particles(self, occupancy_grid) -> None:
         """Spread particles within the known lower-right kidnapping room."""
 
@@ -69,9 +83,12 @@ class StudentLocalizer:
 
         for particle in self.particles:
             while True:
-                # Known kidnapping pose is approximately (0.9, -2.1).
-                x = self.random.gauss(0.9, 0.20)
-                y = self.random.gauss(-2.1, 0.20)
+                # The known drop-off room is only a search prior, not a
+                # recovered pose.  Keep it tight enough that the LiDAR scan
+                # can select a real pose inside that room; if it fails, the
+                # controller switches to a global search.
+                x = self.random.gauss(0.9, 0.25)
+                y = self.random.gauss(-2.1, 0.25)
                 theta = self.random.uniform(-pi, pi)
 
                 # Lower-right room bounds.
@@ -86,6 +103,9 @@ class StudentLocalizer:
             particle.y = y
             particle.theta = theta
             particle.weight = 1.0 / len(self.particles)
+        self.recovery_cooldown = 0
+        self.confirmation_streak = 0
+        self._last_candidate_xy = None
     def initialize(self, occupancy_grid) -> None:
         """Initialize particles over a region or the free space.
 
@@ -120,121 +140,240 @@ class StudentLocalizer:
                     )
                 )
     @staticmethod
-    def measurement_likelihood(
+    def _expected_map_range(
+        particle: Particle,
+        scan_angle: float,
+        measured_range: float,
+        occupancy_grid,
+    ) -> float:
+        """Return the first static-map wall range for one LiDAR direction."""
+        resolution = getattr(occupancy_grid, "resolution", 0.1)
+        ray_step = max(resolution, 0.08)
+        # We only need to look slightly beyond the measured return.  This
+        # makes an unexpected wall a strong mismatch without doing a full
+        # long-range ray cast for every particle.
+        max_range = min(4.0, max(1.0, measured_range + 0.40))
+        world_angle = particle.theta + scan_angle
+
+        distance = ray_step
+        while distance <= max_range:
+            world_x = particle.x + cos(world_angle) * distance
+            world_y = particle.y + sin(world_angle) * distance
+
+            if occupancy_grid.world_occupied(world_x, world_y):
+                return distance
+
+            distance += ray_step
+
+        return max_range
+
+    @classmethod
+    def measurement_log_likelihood(
+        cls,
         particle: Particle,
         scan_points_robot: list[tuple[float, float]],
         occupancy_grid,
     ) -> float:
+        """Score measured ranges against the first wall in the static map.
+
+        Endpoint-only scoring made mirrored rooms look equally good: a return
+        could land on *some* nearby wall even when the wall distance was wrong.
+        Comparing the measured range with the map's first occupied cell also
+        penalizes a wall that should not exist at the candidate pose.
+        """
         if not scan_points_robot:
-            return 1e-12
+            return -20.0
 
         resolution = getattr(occupancy_grid, "resolution", 0.1)
-        # Use more endpoints so small asymmetric landmarks affect the score.
-        stride = max(1, len(scan_points_robot) // 48)
-
+        stride = max(1, len(scan_points_robot) // 36)
+        # The global hypotheses are initially spaced by roughly one map cell
+        # and have noisy headings.  This tolerance keeps the correct basin
+        # alive long enough for the full scan to separate it from a mirror.
+        sigma = max(0.20, 2.0 * resolution)
         total_score = 0.0
         used_points = 0
 
         for forward, left in scan_points_robot[::stride]:
             measured_range = hypot(forward, left)
-
-            if measured_range < 0.05:
+            if measured_range < 0.08:
                 continue
 
-            cos_theta = cos(particle.theta)
-            sin_theta = sin(particle.theta)
+            scan_angle = math.atan2(left, forward)
+            expected_range = cls._expected_map_range(
+                particle,
+                scan_angle,
+                measured_range,
+                occupancy_grid,
+            )
+            range_error = abs(expected_range - measured_range)
 
-            endpoint_x = (
-                particle.x
+            # Gaussian range agreement.  Unlike the old endpoint score, this
+            # does not saturate when a return is merely near a wall.
+            total_score += -0.5 * (range_error / sigma) ** 2
+            used_points += 1
+
+        if used_points == 0:
+            return -20.0
+
+        return max(-20.0, total_score / used_points)
+
+    @classmethod
+    def measurement_likelihood(
+        cls,
+        particle: Particle,
+        scan_points_robot: list[tuple[float, float]],
+        occupancy_grid,
+    ) -> float:
+        return exp(
+            cls.measurement_log_likelihood(
+                particle,
+                scan_points_robot,
+                occupancy_grid,
+            )
+        )
+
+    def scan_log_likelihood(
+        self,
+        pose: Pose2D,
+        scan_points_robot: list[tuple[float, float]],
+        occupancy_grid,
+    ) -> float:
+        """Score the current estimate directly against the static map."""
+        return self.measurement_log_likelihood(
+            Particle(pose.x, pose.y, pose.theta, 1.0),
+            scan_points_robot,
+            occupancy_grid,
+        )
+
+    @staticmethod
+    def unexpected_endpoint_fraction(
+        pose: Pose2D,
+        scan_points_robot: list[tuple[float, float]],
+        occupancy_grid,
+    ) -> float:
+        """Estimate how much of the scan hits walls absent from the map.
+
+        A compact movable obstacle can create a few unexpected endpoints and
+        should still be handled by A*.  A large fraction of unexpected wall
+        returns is evidence that the pose is in the wrong room.
+        """
+        if not scan_points_robot:
+            return 1.0
+
+        stride = max(1, len(scan_points_robot) // 48)
+        mismatch = 0.0
+        considered = 0
+        cos_theta = cos(pose.theta)
+        sin_theta = sin(pose.theta)
+
+        for forward, left in scan_points_robot[::stride]:
+            if hypot(forward, left) < 0.08:
+                continue
+
+            world_x = (
+                pose.x
                 + cos_theta * forward
                 - sin_theta * left
             )
-            endpoint_y = (
-                particle.y
+            world_y = (
+                pose.y
                 + sin_theta * forward
                 + cos_theta * left
             )
+            row, col = occupancy_grid.world_to_cell(world_x, world_y)
+            considered += 1
 
-            endpoint_row, endpoint_col = occupancy_grid.world_to_cell(
-                endpoint_x,
-                endpoint_y,
-            )
-
-            if not occupancy_grid.in_bounds(
-                endpoint_row,
-                endpoint_col,
-            ):
-                total_score -= 3.0
+            if occupancy_grid.occupied(row, col):
                 continue
 
-            used_points += 1
-
-            # Allow a one-cell tolerance for map/LiDAR discretization.
-            endpoint_hit = False
-
+            near_map_wall = False
             for row_offset in (-1, 0, 1):
                 for col_offset in (-1, 0, 1):
-                    row = endpoint_row + row_offset
-                    col = endpoint_col + col_offset
+                    if occupancy_grid.occupied(
+                        row + row_offset,
+                        col + col_offset,
+                    ):
+                        near_map_wall = True
 
-                    if occupancy_grid.occupied(row, col):
-                        endpoint_hit = True
+            mismatch += 0.5 if near_map_wall else 1.0
 
-            # Check that the ray was unobstructed before reaching its endpoint.
-            ray_steps = min(
-                16,
-                max(2, int(measured_range / (2.0 * resolution))),
+        if considered == 0:
+            return 1.0
+        return mismatch / considered
+
+    @staticmethod
+    def unexpected_mismatch_sector_fraction(
+        pose: Pose2D,
+        scan_points_robot: list[tuple[float, float]],
+        occupancy_grid,
+    ) -> float:
+        """Return the fraction of angular sectors with broad map mismatch.
+
+        A movable obstacle usually affects only one or two neighboring scan
+        sectors.  A wrong global pose makes walls disagree over much of the
+        360-degree scan.  Recovery should require the latter pattern.
+        """
+        if not scan_points_robot:
+            return 1.0
+
+        sector_count = 12
+        mismatch = [0.0] * sector_count
+        considered = [0] * sector_count
+        stride = max(1, len(scan_points_robot) // 48)
+        cos_theta = cos(pose.theta)
+        sin_theta = sin(pose.theta)
+
+        for forward, left in scan_points_robot[::stride]:
+            if hypot(forward, left) < 0.08:
+                continue
+
+            angle = math.atan2(left, forward)
+            sector = min(
+                sector_count - 1,
+                int(((angle + pi) / (2.0 * pi)) * sector_count),
+            )
+            world_x = (
+                pose.x
+                + cos_theta * forward
+                - sin_theta * left
+            )
+            world_y = (
+                pose.y
+                + sin_theta * forward
+                + cos_theta * left
+            )
+            row, col = occupancy_grid.world_to_cell(world_x, world_y)
+            considered[sector] += 1
+
+            if occupancy_grid.occupied(row, col):
+                continue
+
+            near_map_wall = False
+            for row_offset in (-1, 0, 1):
+                for col_offset in (-1, 0, 1):
+                    if occupancy_grid.occupied(
+                        row + row_offset,
+                        col + col_offset,
+                    ):
+                        near_map_wall = True
+
+            mismatch[sector] += (
+                0.5 if near_map_wall else 1.0
             )
 
-            free_count = 0
+        populated_sectors = [
+            index
+            for index, count in enumerate(considered)
+            if count > 0
+        ]
+        if not populated_sectors:
+            return 1.0
 
-            for step in range(1, ray_steps + 1):
-                fraction = step / (ray_steps + 1)
-
-                sample_forward = fraction * forward
-                sample_left = fraction * left
-
-                sample_x = (
-                    particle.x
-                    + cos_theta * sample_forward
-                    - sin_theta * sample_left
-                )
-                sample_y = (
-                    particle.y
-                    + sin_theta * sample_forward
-                    + cos_theta * sample_left
-                )
-
-                sample_row, sample_col = occupancy_grid.world_to_cell(
-                    sample_x,
-                    sample_y,
-                )
-
-                if not occupancy_grid.occupied(
-                    sample_row,
-                    sample_col,
-                ):
-                    free_count += 1
-
-            free_ratio = free_count / ray_steps
-            endpoint_score = 1.0 if endpoint_hit else 0.0
-
-            # Endpoint agreement is the important global-localization cue.
-            # Penalize a pose whose scan endpoints land in open space.
-            agreement = (
-                0.85 * endpoint_score
-                + 0.15 * free_ratio
-            )
-
-            total_score += 8.0 * (agreement - 0.5)
-
-        if used_points == 0:
-            return 1e-12
-
-        average_score = total_score / used_points
-        average_score = max(-12.0, min(3.0, average_score))
-
-        return exp(average_score)
+        mismatched_sectors = sum(
+            mismatch[index] / considered[index] >= 0.45
+            for index in populated_sectors
+        )
+        return mismatched_sectors / len(populated_sectors)
         
     def effective_sample_size(self) -> float:
         """Measure how concentrated the particle weights are."""
@@ -289,11 +428,19 @@ class StudentLocalizer:
         self.particles = new_particles
     def pose_is_confident(self) -> bool:
         return (
-            self.last_position_spread_m < 0.20
-            and self.last_heading_concentration > 0.85
-            and self.last_max_weight >= 0.02
+            # Concentration alone is not enough; a mirrored room can also
+            # produce a tight particle cluster.
+            self.confirmation_streak >= 25
+            # The range model is intentionally conservative around thin
+            # walls and grid boundaries.  Accept a slightly lower score when
+            # one mode is clearly better than the alternatives.
+            and self.last_best_log_score >= -1.20
+            and self.last_mode_margin >= 0.15
+            and self.last_position_spread_m < 0.18
+            and self.last_heading_concentration > 0.88
+            and self.last_max_weight >= 0.015
             and self.last_effective_sample_size
-            <= 0.35 * len(self.particles)
+            <= 0.55 * len(self.particles)
         )
     def update(
         self,
@@ -336,38 +483,52 @@ class StudentLocalizer:
     
         # 2. LiDAR measurement update
         likelihoods = []
+        log_scores = []
 
         for particle in self.particles:
             if occupancy_grid.world_occupied(particle.x, particle.y):
                 likelihood = 1e-12
                 particle.weight = likelihood
             else:
-                likelihood = self.measurement_likelihood(
+                log_score = self.measurement_log_likelihood(
                     particle,
                     scan_points_robot,
                     occupancy_grid,
                 )
+                likelihood = exp(log_score)
                 particle.weight *= likelihood
 
             likelihoods.append(likelihood)
+            log_scores.append(math.log(max(likelihood, 1e-12)))
 
-        # Evaluate recovery only after every particle was scored.
-        average_likelihood = sum(likelihoods) / len(likelihoods)
+        ranked_scores = sorted(
+            zip(log_scores, self.particles),
+            key=lambda item: item[0],
+            reverse=True,
+        )
+        if ranked_scores:
+            best_score, best_particle = ranked_scores[0]
+            second_mode_score = None
+            for score, candidate in ranked_scores[1:]:
+                if hypot(
+                    candidate.x - best_particle.x,
+                    candidate.y - best_particle.y,
+                ) > 0.45:
+                    second_mode_score = score
+                    break
 
-        if average_likelihood < 0.01:
-            self.recovery_streak += 1
-        else:
-            self.recovery_streak = 0
+            self.last_best_log_score = best_score
+            self.last_second_mode_log_score = (
+                float("-inf")
+                if second_mode_score is None
+                else second_mode_score
+            )
+            self.last_mode_margin = (
+                0.0
+                if second_mode_score is None
+                else best_score - second_mode_score
+            )
 
-        if (
-            self.recovery_streak >= 5
-            and self.recovery_cooldown == 0
-        ):
-            # Ask the controller to begin active relocalization.
-            self.relocalization_requested = True
-            self.recovery_streak = 0
-            self.recovery_cooldown = 600
-                
         # 3. Normalize weights once, after all particles are updated
         total_weight = sum(
             particle.weight for particle in self.particles
@@ -405,6 +566,38 @@ class StudentLocalizer:
             sine_heading,
             cosine_heading,
         )
+        self.last_pose_log_score = self.measurement_log_likelihood(
+            Particle(
+                estimated_x,
+                estimated_y,
+                estimated_theta,
+                1.0,
+            ),
+            scan_points_robot,
+            occupancy_grid,
+        )
+        self.last_unexpected_endpoint_fraction = (
+            self.unexpected_endpoint_fraction(
+                Pose2D(
+                    estimated_x,
+                    estimated_y,
+                    estimated_theta,
+                ),
+                scan_points_robot,
+                occupancy_grid,
+            )
+        )
+        self.last_mismatch_sector_fraction = (
+            self.unexpected_mismatch_sector_fraction(
+                Pose2D(
+                    estimated_x,
+                    estimated_y,
+                    estimated_theta,
+                ),
+                scan_points_robot,
+                occupancy_grid,
+            )
+        )
         self.last_position_spread_m = math.sqrt(
             sum(
                 particle.weight
@@ -427,6 +620,56 @@ class StudentLocalizer:
             (particle.weight for particle in self.particles),
             default=0.0,
         )
+
+        candidate_is_good = (
+            self.last_best_log_score >= -1.20
+            and self.last_mode_margin >= 0.15
+            and self.last_position_spread_m < 0.25
+            and self.last_heading_concentration > 0.80
+        )
+        if candidate_is_good:
+            if (
+                self._last_candidate_xy is not None
+                and hypot(
+                    estimated_x - self._last_candidate_xy[0],
+                    estimated_y - self._last_candidate_xy[1],
+                ) < 0.30
+            ):
+                self.confirmation_streak += 1
+            else:
+                self.confirmation_streak = 1
+            self._last_candidate_xy = (estimated_x, estimated_y)
+        else:
+            self.confirmation_streak = 0
+            self._last_candidate_xy = None
+
+        # A wrong room normally gives a poor scan score even if its particles
+        # have temporarily collapsed into a tight cluster.  Use that direct
+        # mismatch as the recovery trigger instead of the old population-wide
+        # average, which could stay above threshold because of unrelated
+        # particles in other rooms.
+        if self.defer_resampling:
+            self.recovery_streak = 0
+        elif (
+            self.last_pose_log_score < -1.10
+            and self.last_unexpected_endpoint_fraction > 0.35
+            and self.last_mismatch_sector_fraction >= 0.50
+        ):
+            self.recovery_streak += 1
+        else:
+            self.recovery_streak = 0
+
+        if (
+            # Give the controller time to classify a newly appearing compact
+            # obstacle and run A* before interpreting the returns as a room
+            # mismatch.  A genuine kidnapping still produces a persistent
+            # mismatch and reaches this threshold quickly.
+            self.recovery_streak >= 20
+            and self.recovery_cooldown == 0
+        ):
+            self.relocalization_requested = True
+            self.recovery_streak = 0
+            self.recovery_cooldown = 120
 
         if (
             effective_size < 0.5 * len(self.particles)

@@ -1,0 +1,35 @@
+{
+  "source": "/home/chillgill/Downloads/CMPE185_Autonomous_Indoor_Delivery_Project_student_package/CMPE185_Autonomous_Indoor_Delivery_Project_student_package/results/Kidnap_Run/run_20261211_203700.csv",
+  "duration_s": 1185.024,
+  "position_rmse_m": 0.15277440432211492,
+  "position_max_error_m": 4.048146,
+  "heading_rmse_rad": 0.0468993029124381,
+  "heading_max_error_rad": 1.25724,
+  "ground_truth_path_length_m": 33.330235,
+  "average_ground_truth_speed_m_s": 0.028126210945938653,
+  "contact_sample_fraction": 0.0,
+  "lidar_telemetry_fraction": 1.0,
+  "collision_episodes": 0,
+  "goals_reached": 4,
+  "mission_complete_reported": true,
+  "final_home_error_m": 0.124875167307195,
+  "samples_with_estimate": 18517,
+  "maximum_active_waypoint": 34,
+  "final_window_duration_s": 20.0,
+  "final_window_path_gain_m": 0.0,
+  "controller_state_sample_counts": {
+    "rotate": 3031,
+    "drive": 14351,
+    "relocalize": 500,
+    "relocalized": 1,
+    "complete": 634
+  },
+  "safety_state_sample_counts": {
+    "clear": 15426,
+    "relocalize": 500,
+    "slowdown": 1498,
+    "emergency_turn": 351,
+    "escape_forward": 108,
+    "inactive": 634
+  }
+}
