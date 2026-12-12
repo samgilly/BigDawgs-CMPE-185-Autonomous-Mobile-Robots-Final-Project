@@ -100,7 +100,7 @@ With the Webots 3D window focused:
 - `N`: begin a new CSV log
 - `H`: print the controls
 
-The supplied starter is expected to complete only the untouched nominal setup
-(blocker position 1). Positions 2 and 3 and `K` are deliberate student tests.
+The supplied starter is expected to complete the untouched nominal setup
+(blocker position 1),Positions 2 and 3 using an A* algorithm, and `K` within the first 5 seconds of the demonstration.
 
 
