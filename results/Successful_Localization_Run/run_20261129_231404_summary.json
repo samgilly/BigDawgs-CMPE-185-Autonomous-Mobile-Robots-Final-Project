@@ -1,0 +1,30 @@
+{
+  "source": "/home/chillgill/Downloads/CMPE185_Autonomous_Indoor_Delivery_Project_student_package/CMPE185_Autonomous_Indoor_Delivery_Project_student_package/results/run_20261129_231404.csv",
+  "duration_s": 748.736,
+  "position_rmse_m": 0.03044050667883483,
+  "position_max_error_m": 0.246279,
+  "heading_rmse_rad": 0.009349400918885193,
+  "heading_max_error_rad": 0.037176,
+  "ground_truth_path_length_m": 35.025394,
+  "average_ground_truth_speed_m_s": 0.046779364155055986,
+  "contact_sample_fraction": 0.0,
+  "lidar_telemetry_fraction": 1.0,
+  "collision_episodes": 0,
+  "goals_reached": 4,
+  "mission_complete_reported": true,
+  "final_home_error_m": 0.01701784768999874,
+  "samples_with_estimate": 11700,
+  "maximum_active_waypoint": 23,
+  "final_window_duration_s": 20.0,
+  "final_window_path_gain_m": 0.0,
+  "controller_state_sample_counts": {
+    "rotate": 1338,
+    "drive": 9224,
+    "complete": 1138
+  },
+  "safety_state_sample_counts": {
+    "clear": 8516,
+    "slowdown": 2046,
+    "inactive": 1138
+  }
+}
