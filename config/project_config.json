@@ -32,7 +32,7 @@
     "maximum_recoveries_per_waypoint": 2,
     "display_update_steps": 4,
     "telemetry_period_steps": 1,
-    "planning_mode": "provided_waypoints"
+    "planning_mode": "dstar_lite"
   },
   "localization": {
     "mode": "odometry_baseline",

@@ -19,7 +19,7 @@ from navigation import SafetyLayer, WaypointFollower, unicycle_to_wheels
 from occupancy_grid import OccupancyGrid
 from odometry import DifferentialDriveOdometry
 from visualization import DisplayVisualizer
-from planning import astar, simplify_world_path
+from planning import DStarLitePlanner, astar, simplify_world_path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -140,6 +140,17 @@ def main() -> None:
         controller_config["maximum_recoveries_per_waypoint"],
     )
     visualizer = DisplayVisualizer(display, grid)
+    dstar_planner = DStarLitePlanner()
+    planning_mode = str(
+        controller_config.get("planning_mode", "astar")
+    ).strip().lower()
+    use_dstar_lite = planning_mode in {
+        "dstar",
+        "dstar-lite",
+        "dstar_lite",
+        "d* lite",
+    }
+    planner_label = "D* Lite" if use_dstar_lite else "A*"
 
     route = [tuple(point) for point in waypoints_data["baseline_waypoints"]]
     goals = list(waypoints_data["delivery_goals"])
@@ -205,11 +216,28 @@ def main() -> None:
         if start_cell is None or goal_cell is None:
             return []
 
-        cell_path = astar(
-            map_for_planning,
-            start_cell,
-            goal_cell,
-        )
+        if use_dstar_lite:
+            cell_path = dstar_planner.plan(
+                map_for_planning,
+                start_cell,
+                goal_cell,
+            )
+            if not cell_path:
+                print(
+                    "WARNING: D* Lite returned no path; "
+                    "using A* fallback"
+                )
+                cell_path = astar(
+                    map_for_planning,
+                    start_cell,
+                    goal_cell,
+                )
+        else:
+            cell_path = astar(
+                map_for_planning,
+                start_cell,
+                goal_cell,
+            )
 
         if not cell_path:
             return []
@@ -544,7 +572,7 @@ def main() -> None:
                     dynamic_plan_attempts += 1
 
                     print(
-                        "WARNING: obstacle-free A* plan failed "
+                        f"WARNING: obstacle-free {planner_label} plan failed "
                         f"({dynamic_plan_attempts}/"
                         f"{maximum_dynamic_plan_attempts})"
                     )
@@ -565,7 +593,7 @@ def main() -> None:
 
                     if dynamic_plan_attempts >= maximum_dynamic_plan_attempts:
                         print(
-                            "WARNING: three A* attempts failed; "
+                            f"WARNING: three {planner_label} attempts failed; "
                             "injecting particles again"
                         )
 
@@ -731,8 +759,8 @@ def main() -> None:
                     # below falls back to global relocalization.
                     if not localization_confirmed:
                         print(
-                            "WARNING: blocked route/map mismatch; "
-                            "relocalizing before A*"
+                                "WARNING: blocked route/map mismatch; "
+                                f"relocalizing before {planner_label}"
                         )
 
                         use_room_prior = first_recovery_pending
@@ -771,13 +799,14 @@ def main() -> None:
                             safety.reset_for_waypoint()
 
                             print(
-                                "INFO: replanned around LiDAR obstacle"
+                                f"INFO: replanned around LiDAR obstacle "
+                                f"with {planner_label}"
                             )
                         else:
                             dynamic_plan_attempts += 1
 
                             print(
-                                "WARNING: no obstacle-free route "
+                                f"WARNING: no obstacle-free {planner_label} route "
                                 f"({dynamic_plan_attempts}/"
                                 f"{maximum_dynamic_plan_attempts})"
                             )
